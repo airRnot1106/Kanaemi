@@ -1,16 +1,17 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
 
 use kanaemi_config::{
-    APPLICATION_TABLE, ApplicationTables, DictionarySource, FILE_NAME, Files, ProblemKind,
-    RegistrationTables, SELECTIONS_FILE, Settings, TEMPLATE, UNBOUND, USER_CUSTOM_FILE, actions,
-    binding_tables, bindings_table, default_romaji_table, format_action, key_names, mode_table,
-    os_table, parse_action, parse_binding_key, parse_chord, read_or_create, read_romaji_table,
-    sendable_keys,
+    APPLICATION_TABLE, ApplicationTables, DictionarySource, FILE_NAME, FallbackServer, Files,
+    ProblemKind, RegistrationTables, SELECTIONS_FILE, Settings, TEMPLATE, UNBOUND,
+    USER_CUSTOM_FILE, actions, binding_tables, bindings_table, default_romaji_table, format_action,
+    key_names, mode_table, os_table, parse_action, parse_binding_key, parse_chord, read_or_create,
+    read_romaji_table, sendable_keys,
 };
 use kanaemi_core::{
     Action, Binding, Chord, Config, Gesture, Key, Mode, Modifiers, Os, Remap, RomajiTable,
@@ -202,6 +203,119 @@ fn a_control_port_is_a_port_number() {
         assert_eq!(problems, ["control.port"], "{value}");
         assert_eq!(settings.control_port, None, "{value}");
     }
+}
+
+fn fallback(text: &str) -> (Option<FallbackServer>, Vec<String>) {
+    let (settings, problems) = load(text);
+    (settings.fallback, problems)
+}
+
+fn server(address: &str, timeout_ms: u64) -> Option<FallbackServer> {
+    Some(FallbackServer {
+        address: address.parse().unwrap(),
+        timeout: Duration::from_millis(timeout_ms),
+    })
+}
+
+#[test]
+fn a_conversion_server_on_this_machine_is_read_from_the_fallback_table() {
+    for (url, address) in [
+        ("http://127.0.0.1:47301", "127.0.0.1:47301"),
+        ("http://127.0.0.1:47301/", "127.0.0.1:47301"),
+        ("http://127.1.2.3:47301", "127.1.2.3:47301"),
+        ("http://[::1]:47301", "[::1]:47301"),
+        ("http://localhost:47301", "127.0.0.1:47301"),
+    ] {
+        assert_eq!(
+            fallback(&format!("[fallback]\nurl = \"{url}\"")),
+            (server(address, 50), vec![]),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn without_a_conversion_server_none_is_asked() {
+    assert_eq!(fallback(""), (None, vec![]));
+    assert_eq!(fallback(TEMPLATE), (None, vec![]));
+    assert_eq!(fallback("[fallback]\ntimeout_ms = 80"), (None, vec![]));
+}
+
+#[test]
+fn a_conversion_server_elsewhere_or_not_written_as_http_with_a_port_is_left_out() {
+    for url in [
+        "http://192.168.0.2:47301",
+        "http://0.0.0.0:47301",
+        "http://example.com:47301",
+        "http://[::2]:47301",
+        "http://[::ffff:127.0.0.1]:47301",
+        "https://127.0.0.1:47301",
+        "127.0.0.1:47301",
+        "http://127.0.0.1",
+        "http://127.0.0.1:",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:+80",
+        "http://127.0.0.1:47301/api",
+        "http://127.0.0.1:47301?a=1",
+        "http://127.0.0.1:47301#a",
+        "http://user@127.0.0.1:47301",
+        "http://::1:47301",
+        "",
+    ] {
+        let (settings, problems) = Settings::load(
+            format!("[fallback]\nurl = \"{url}\""),
+            Path::new("/nonexistent"),
+        );
+        assert_eq!(settings.fallback, None, "{url}");
+        assert_eq!(
+            problems
+                .iter()
+                .map(|p| (&*p.item, &p.kind))
+                .collect::<Vec<_>>(),
+            [("fallback.url", &ProblemKind::NotALoopbackUrl)],
+            "{url}"
+        );
+    }
+    assert_eq!(
+        fallback("[fallback]\nurl = 47301"),
+        (None, vec!["fallback.url".to_owned()])
+    );
+}
+
+#[test]
+fn how_long_to_wait_for_the_conversion_server_is_read_in_milliseconds() {
+    assert_eq!(
+        fallback("[fallback]\nurl = \"http://127.0.0.1:47301\"\ntimeout_ms = 80"),
+        (server("127.0.0.1:47301", 80), vec![])
+    );
+}
+
+#[test]
+fn a_wait_that_is_not_a_whole_number_above_0_keeps_the_default() {
+    for value in ["0", "-1", "1.5", "\"80\""] {
+        let (settings, problems) = Settings::load(
+            format!("[fallback]\nurl = \"http://127.0.0.1:47301\"\ntimeout_ms = {value}"),
+            Path::new("/nonexistent"),
+        );
+        assert_eq!(settings.fallback, server("127.0.0.1:47301", 50), "{value}");
+        assert_eq!(
+            problems
+                .iter()
+                .map(|p| (&*p.item, &p.kind))
+                .collect::<Vec<_>>(),
+            [("fallback.timeout_ms", &ProblemKind::NotAPositiveInteger)],
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_fallback_item_is_reported() {
+    assert_eq!(
+        fallback("[fallback]\nmodel = \"x\""),
+        (None, vec!["fallback.model".to_owned()])
+    );
 }
 
 fn home() -> PathBuf {
@@ -600,6 +714,12 @@ fn the_template_states_the_defaults() {
     let (settings, problems) = load(&uncommented_template());
     assert_eq!(problems, Vec::<String>::new());
     assert_eq!(settings.config, defaults());
+}
+
+#[test]
+fn the_template_shows_a_conversion_server_on_this_machine_waited_for_by_default() {
+    let (settings, _) = load(&uncommented_template());
+    assert_eq!(settings.fallback, server("127.0.0.1:47301", 50));
 }
 
 #[test]
@@ -1535,6 +1655,7 @@ const PLACES: &[(&str, &[&str])] = &[
     ("romaji", &["tables", "keep_unfinished", "unknown"]),
     ("control", &["port", "unknown"]),
     ("ranking", &["model", "unknown"]),
+    ("fallback", &["url", "timeout_ms", "unknown"]),
     ("functions", &["disabled", "unknown"]),
     (
         "keys",
@@ -1578,7 +1699,8 @@ const VALUES: &[&str] = &[
     "[\"custom\"]", "[\"builtin:date\"]", "[\"builtin:unknown\"]", "[\"../x.tsv\"]",
     "[\"/x.tsv\"]", "[\"sub/a.tsv\"]", "[\"custom\", \"custom\"]", "[\"hepburn\", \"azik\"]",
     "[\"unknown\"]", "[\"cmd\", \"ctrl\", \"alt\"]", "[\"shift\"]", "[1]", "{ a = 1 }",
-    "[\"com.mitchellh.ghostty\", \"WindowsTerminal.exe\"]",
+    "[\"com.mitchellh.ghostty\", \"WindowsTerminal.exe\"]", "\"http://127.0.0.1:47301\"",
+    "\"http://[::1]:47301/\"", "\"http://localhost:\"", "\"http://[::1\"", "\"http://[]:1\"",
 ];
 
 fn settings_text() -> impl Strategy<Value = String> {

@@ -5,7 +5,9 @@
 //! can show it and the IME can log it.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use kanaemi_core::{
     Action, Binding, Bindings, Chord, Config, Gesture, Key, Mode, Modifiers, Os, Remap, RomajiTable,
@@ -22,6 +24,9 @@ use crate::{
 
 /// The name the dictionary list gives the user custom dictionary.
 pub const USER_CUSTOM: &str = "custom";
+
+/// How long the conversion server is waited for when no wait is written.
+pub const DEFAULT_FALLBACK_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -46,6 +51,18 @@ pub struct Settings {
     /// What the registration table and the mode tables inside it write,
     /// where [`Config::bindings`] has what each mode binds.
     pub registration_tables: RegistrationTables,
+    /// The conversion server asked for a reading no dictionary has; `None`
+    /// asks none.
+    pub fallback: Option<FallbackServer>,
+}
+
+/// A conversion server on this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FallbackServer {
+    /// A loopback address, never a name to look up.
+    pub address: SocketAddr,
+    /// How long an answer is waited for.
+    pub timeout: Duration,
 }
 
 /// A line of a scene's bindings table: the key, how it is pressed, and its
@@ -112,6 +129,9 @@ pub enum ProblemKind {
     NotAPositiveInteger,
     /// A port is a whole number from 1 to 65535.
     NotAPort,
+    /// A conversion server is written `http://host:port`, with a loopback
+    /// address or `localhost` as its host.
+    NotALoopbackUrl,
     /// Keys used while typing are bound to an action written `@name`.
     UnknownAction(String),
     /// An action that means nothing where it is bound.
@@ -154,6 +174,7 @@ impl std::fmt::Display for ProblemKind {
             Self::ModifierKey => write!(f, "a modifier key cannot be sent as another key"),
             Self::NotAPositiveInteger => write!(f, "not a whole number above 0"),
             Self::NotAPort => write!(f, "not a whole number from 1 to 65535"),
+            Self::NotALoopbackUrl => write!(f, "not http://host:port with a host on this machine"),
             Self::UnknownAction(name) => write!(f, "unknown action {name}"),
             Self::ActionNotHere(name) => write!(f, "{name} does nothing here"),
             Self::ActionNotHeld(name) => write!(f, "{name} cannot be bound to a key held"),
@@ -187,15 +208,20 @@ impl Settings {
                 disabled_functions: Vec::new(),
                 application_tables: ApplicationTables::default(),
                 registration_tables: RegistrationTables::default(),
+                fallback: None,
             },
             problems: Vec::new(),
             dir: dir.as_ref(),
+            fallback_timeout: DEFAULT_FALLBACK_TIMEOUT,
         };
         match text.as_ref().parse::<Table>() {
             Ok(table) => reader.read(table),
             Err(error) => {
                 reader.problem(FILE_NAME, ProblemKind::Syntax(error.message().to_owned()))
             }
+        }
+        if let Some(server) = &mut reader.settings.fallback {
+            server.timeout = reader.fallback_timeout;
         }
         (reader.settings, reader.problems)
     }
@@ -218,6 +244,9 @@ struct Reader<'a> {
     settings: Settings,
     problems: Vec<Problem>,
     dir: &'a Path,
+    /// The wait read from the fallback table, whichever of its lines comes
+    /// first, for the server once the whole file is read.
+    fallback_timeout: Duration,
 }
 
 impl Reader<'_> {
@@ -242,6 +271,7 @@ impl Reader<'_> {
                 "control" => self.section(&name, value, Self::control),
                 "ranking" => self.section(&name, value, Self::ranking),
                 "functions" => self.section(&name, value, Self::functions),
+                "fallback" => self.section(&name, value, Self::fallback),
                 "files" => self.files(value),
                 _ => self.problem(name, ProblemKind::UnknownItem),
             }
@@ -319,6 +349,26 @@ impl Reader<'_> {
         match value.as_bool() {
             Some(model) => self.settings.ranking_model = model,
             None => self.problem(item, ProblemKind::NotABool),
+        }
+    }
+
+    fn fallback(&mut self, item: &str, key: &str, value: Value) {
+        match key {
+            "url" => match value.as_str().and_then(loopback_address) {
+                Some(address) => {
+                    self.settings.fallback = Some(FallbackServer {
+                        address,
+                        timeout: DEFAULT_FALLBACK_TIMEOUT,
+                    });
+                }
+                None if value.is_str() => self.problem(item, ProblemKind::NotALoopbackUrl),
+                None => self.problem(item, ProblemKind::NotAString),
+            },
+            "timeout_ms" => match value.as_integer().and_then(|ms| u64::try_from(ms).ok()) {
+                Some(ms) if ms > 0 => self.fallback_timeout = Duration::from_millis(ms),
+                _ => self.problem(item, ProblemKind::NotAPositiveInteger),
+            },
+            _ => self.problem(item, ProblemKind::UnknownItem),
         }
     }
 
@@ -692,6 +742,34 @@ impl Reader<'_> {
         };
         Some((from, to))
     }
+}
+
+/// The address `url` names, written `http://host:port` with an optional
+/// trailing `/`, when its host is on this machine. `localhost` is taken as
+/// 127.0.0.1 without asking a resolver, which might answer otherwise.
+fn loopback_address(url: &str) -> Option<SocketAddr> {
+    let authority = url.strip_prefix("http://")?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (host, port) = rest.split_once("]:")?;
+            (IpAddr::V6(host.parse::<Ipv6Addr>().ok()?), port)
+        }
+        None => {
+            let (host, port) = authority.split_once(':')?;
+            let host = if host.eq_ignore_ascii_case("localhost") {
+                Ipv4Addr::LOCALHOST
+            } else {
+                host.parse::<Ipv4Addr>().ok()?
+            };
+            (IpAddr::V4(host), port)
+        }
+    };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port.parse::<u16>().ok().filter(|&p| p > 0)?;
+    host.is_loopback().then_some(SocketAddr::new(host, port))
 }
 
 /// Writes `from` into a table as `to`, in place of a line for the same key
