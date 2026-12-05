@@ -11,11 +11,11 @@ use crate::{CandidateFacts, nfc};
 /// How many candidates the fallback is asked for.
 const MAX_FALLBACK_CANDIDATES: usize = 3;
 
+/// What candidates from the fallback carry as their source.
+const SOURCE: &str = "fallback";
+
 /// A converter asked for a reading no dictionary has.
 pub trait Fallback {
-    /// What candidates from it carry as their source.
-    fn name(&self) -> &str;
-
     /// At most `limit` surfaces for `reading` typed after `context`, best
     /// first; none when it has none in time.
     fn convert(&self, reading: &str, context: &str, limit: usize) -> Vec<String>;
@@ -71,7 +71,7 @@ impl Engine {
             .into_iter()
             .map(|f| Candidate {
                 surface: f.facts.surface,
-                source: Some(fallback.name().to_owned()),
+                source: Some(SOURCE.to_owned()),
                 preview: None,
             })
             .collect()

@@ -31,10 +31,6 @@ impl Fake {
 }
 
 impl Fallback for Fake {
-    fn name(&self) -> &str {
-        "fake"
-    }
-
     fn convert(&self, reading: &str, context: &str, limit: usize) -> Vec<String> {
         self.asked
             .borrow_mut()
@@ -88,14 +84,14 @@ fn the_fallback_is_asked_for_three_and_what_it_gives_past_three_is_cut() {
 }
 
 #[test]
-fn a_candidate_from_the_fallback_carries_its_name_as_the_source() {
+fn a_candidate_from_the_fallback_carries_fallback_as_its_source() {
     let fake = Fake::giving(&["機械学習"]);
     let candidates = engine(&fake).convert("きかいがくしゅう", None);
     assert_eq!(
         candidates,
         [Candidate {
             surface: "機械学習".to_owned(),
-            source: Some("fake".to_owned()),
+            source: Some("fallback".to_owned()),
             preview: None,
         }]
     );
