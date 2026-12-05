@@ -7,13 +7,14 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use kanaemi_config::{DictionarySource, Files};
+use kanaemi_config::{DictionarySource, FallbackServer, Files};
 use kanaemi_core::{Candidate, Config, Converter, Effect, Event, Mode};
-use kanaemi_engine::{Engine, Functions, LineSink, Selections};
+use kanaemi_engine::{Engine, Fallback, Functions, LineSink, Selections};
 use kanaemi_functions::LuauFunctions;
 
 use crate::control::{ControlPort, ControlRequest};
 use crate::dictionaries::{self, FileStamp, Stamp};
+use crate::fallback::ServerFallback;
 use crate::functions;
 use crate::settings;
 
@@ -57,6 +58,10 @@ pub struct Profile {
     /// Whether the settings say to rank with the model. The engine follows
     /// only when it changes, so a toggle outlives other settings read again.
     ranking_model: bool,
+    /// The conversion server as the settings name it.
+    fallback_server: Option<FallbackServer>,
+    /// What the engine asks for a reading no dictionary has.
+    fallback: Option<Rc<dyn Fallback>>,
     settings_stamp: Option<kanaemi_engine::FileStamp>,
     dictionary_stamp: Stamp,
     user_stamp: FileStamp,
@@ -107,6 +112,8 @@ impl Profile {
         );
         engine.set_functions(Some(functions.clone() as Rc<dyn Functions>));
         engine.set_model_enabled(settings.ranking_model);
+        let fallback = fallback(settings.fallback);
+        engine.set_fallback(fallback.clone());
         let mut profile = Self {
             access,
             config: settings.config,
@@ -118,6 +125,8 @@ impl Profile {
             functions_stamp,
             disabled_functions: settings.disabled_functions,
             ranking_model: settings.ranking_model,
+            fallback_server: settings.fallback,
+            fallback,
             settings_stamp,
             dictionary_stamp,
             user_stamp,
@@ -164,6 +173,14 @@ impl Profile {
                     .borrow_mut()
                     .set_model_enabled(settings.ranking_model);
             }
+            if settings.fallback != self.fallback_server {
+                self.fallback_server = settings.fallback;
+                self.fallback = fallback(settings.fallback);
+                self.engine
+                    .0
+                    .borrow_mut()
+                    .set_fallback(self.fallback.clone());
+            }
             self.settings_stamp = stamp;
             self.config = settings.config;
             self.dictionaries = settings.dictionaries;
@@ -204,6 +221,7 @@ impl Profile {
                 self.access,
             );
             engine.set_functions(Some(self.functions.clone() as Rc<dyn Functions>));
+            engine.set_fallback(self.fallback.clone());
             let mut shared = self.engine.0.borrow_mut();
             let previous = std::mem::replace(&mut *shared, engine);
             // A sandbox cannot read the user custom dictionary back, so the
@@ -316,6 +334,14 @@ impl Profile {
     }
 }
 
+/// What the engine asks for a reading no dictionary has, from the server the
+/// settings name. Only macOS asks one for now; the asking itself is the same
+/// on every OS.
+fn fallback(server: Option<FallbackServer>) -> Option<Rc<dyn Fallback>> {
+    let server = server.filter(|_| cfg!(target_os = "macos"))?;
+    Some(Rc::new(ServerFallback::new(server)))
+}
+
 /// Requests from other programs, on the port the settings name.
 impl Profile {
     /// Takes requests from now on, waking the thread fields are served on
@@ -417,6 +443,7 @@ mod tests {
     use kanaemi_engine::Dictionary;
 
     use super::*;
+    use crate::fake_server::FakeServer;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1219,5 +1246,80 @@ mod tests {
             "a focus move without picks keeps the newer record"
         );
         assert_eq!(surfaces(&Profile::open(&dir), "きしゃ"), ["貴社", "記者"]);
+    }
+
+    /// A folder whose settings ask the conversion server at `url`.
+    fn asking(name: &str, url: &str) -> PathBuf {
+        let dir = temp_dir(name);
+        fs::write(dir.join(FILE_NAME), fallback_settings(url)).unwrap();
+        dir
+    }
+
+    fn fallback_settings(url: &str) -> String {
+        format!("[fallback]\nurl = \"{url}\"\ntimeout_ms = 1000\n")
+    }
+
+    /// Writes the settings file anew, as a change the next reload sees.
+    fn rewrite_settings(dir: &Path, text: &str) {
+        let path = dir.join(FILE_NAME);
+        fs::write(&path, text).unwrap();
+        age(&path);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reading_no_dictionary_has_converts_to_what_the_conversion_server_gives() {
+        let server = FakeServer::giving(r#"{"candidates":["機械学習","機会学習"]}"#);
+        let profile = Profile::open(asking("fallback", &server.url()));
+        assert_eq!(
+            surfaces(&profile, "きかいがくしゅう"),
+            ["機械学習", "機会学習"]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_conversion_server_changed_in_the_settings_is_asked_from_then_on() {
+        let first = FakeServer::giving(r#"{"candidates":["機械学習"]}"#);
+        let second = FakeServer::giving(r#"{"candidates":["機会学習"]}"#);
+        let dir = asking("fallback-changed", &first.url());
+        let mut profile = Profile::open(&dir);
+        rewrite_settings(&dir, &fallback_settings(&second.url()));
+        profile.reload_if_changed();
+        assert_eq!(surfaces(&profile, "きかいがくしゅう"), ["機会学習"]);
+        assert_eq!(first.requests().len(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_conversion_server_taken_out_of_the_settings_is_no_longer_asked() {
+        let server = FakeServer::giving(r#"{"candidates":["機械学習"]}"#);
+        let dir = asking("fallback-removed", &server.url());
+        let mut profile = Profile::open(&dir);
+        rewrite_settings(&dir, "");
+        profile.reload_if_changed();
+        assert_eq!(surfaces(&profile, "きかいがくしゅう"), Vec::<String>::new());
+        assert_eq!(server.requests().len(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_conversion_server_is_still_asked_after_the_dictionaries_are_opened_again() {
+        let server = FakeServer::giving(r#"{"candidates":["機械学習"]}"#);
+        let dir = asking("fallback-dictionaries", &server.url());
+        let mut profile = Profile::open(&dir);
+        fs::write(dir.join(DICTIONARY_DIR).join("words.tsv"), "きしゃ\t記者\n").unwrap();
+        profile.reload_if_changed();
+        assert_eq!(surfaces(&profile, "きしゃ"), ["記者"]);
+        assert_eq!(surfaces(&profile, "きかいがくしゅう"), ["機械学習"]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_conversion_server_is_asked_on_macos_only() {
+        let server = FakeServer::giving(r#"{"candidates":["機械学習"]}"#);
+        let profile = Profile::open(asking("fallback-other-os", &server.url()));
+        assert_eq!(surfaces(&profile, "きかいがくしゅう"), Vec::<String>::new());
+        assert_eq!(server.requests().len(), 0);
     }
 }

@@ -9,6 +9,9 @@ mod captured;
 mod control;
 mod dictionaries;
 mod erase;
+#[cfg(test)]
+mod fake_server;
+mod fallback;
 mod field;
 mod functions;
 mod hint;
